@@ -1,4 +1,5 @@
 import { createStore, parseQuickAdd, addDays, parseDateStr, toDateStr } from './store.js';
+import * as sync from './sync.js';
 
 const store = createStore(window.localStorage);
 const $view = document.getElementById('view');
@@ -530,6 +531,7 @@ function renderSettings() {
   $view.innerHTML = `
     <section class="stack">
       <h1>Settings</h1>
+      <div class="card stack" id="sync-card"></div>
       <div class="card stack">
         <h2>Recurring tasks</h2>
         <p class="muted" style="margin:6px 0 0;font-size:14px">These are added to your day automatically. Unfinished daily ones are marked “missed” instead of piling up.</p>
@@ -561,7 +563,7 @@ function renderSettings() {
 
       <div class="card stack">
         <h2>Your data</h2>
-        <p class="muted" style="margin:6px 0 0;font-size:14px">Everything is stored on this device only, in this browser. Export a backup regularly.</p>
+        <p class="muted" style="margin:6px 0 0;font-size:14px">${sync.isSignedIn() ? 'Your data is saved on this device and synced to your account.' : 'Everything is stored on this device only, in this browser. Export a backup regularly.'}</p>
         <div class="actions row wrap">
           <button class="btn" id="exp-json">Download backup (JSON)</button>
           <button class="btn" id="exp-csv">Export tasks (CSV)</button>
@@ -570,6 +572,8 @@ function renderSettings() {
         <div class="row"><span class="muted" style="font-size:13px">${st.tasks.filter((t) => t.status !== 'carried').length} tasks · ${Object.values(st.days).filter((d) => d.closed).length} closed days</span><span class="spacer"></span><button class="btn small danger" id="reset">Erase all data</button></div>
       </div>
     </section>`;
+
+  renderSyncCard($view.querySelector('#sync-card'));
 
   const f = $view.querySelector('#rec-form');
   const syncFreq = () => {
@@ -615,11 +619,106 @@ function renderSettings() {
     });
   };
   $view.querySelector('#reset').onclick = () => {
-    if (!confirm('Erase ALL tasks, history and settings on this device? This can’t be undone.')) return;
+    if (!confirm(`Erase ALL tasks, history and settings${sync.isSignedIn() ? ' on every synced device' : ' on this device'}? This can’t be undone.`)) return;
     if (!confirm('Really erase everything? Consider downloading a backup first.')) return;
-    store.reset(); toast('All data erased'); renderSettings();
+    store.reset(); toast(sync.isSignedIn() ? 'All data erased on every synced device' : 'All data erased'); renderSettings();
   };
 }
+
+// ---------- sync card ----------
+const signin = { email: '', codeSent: false, busy: false };
+const ago = (d) => {
+  if (!d) return 'not yet';
+  const s = Math.round((Date.now() - d) / 1000);
+  return s < 10 ? 'just now' : s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+};
+function renderSyncCard(el) {
+  if (!el) return;
+  if (!sync.configured) {
+    el.innerHTML = `<h2>Sync</h2><p class="muted" style="margin:6px 0 0;font-size:14px">Sync isn’t set up for this copy of the app yet, so data stays on this device.</p>`;
+    return;
+  }
+  const st = syncStatus;
+  if (sync.isSignedIn()) {
+    const label = { syncing: 'Syncing…', synced: `Synced ${ago(st.lastSync)}`, offline: 'Offline — changes will sync when you’re back online', error: `Sync problem: ${st.error}`, idle: 'Connecting…' }[st.state] || '';
+    el.innerHTML = `
+      <h2>Sync</h2>
+      <p style="margin:6px 0 0;font-size:14px">Signed in as <b>${esc(st.email)}</b>. Your tasks sync across every device you sign in on.</p>
+      <div class="row wrap"><span class="chip ${st.state === 'synced' ? 'good' : st.state === 'error' ? 'danger' : st.state === 'offline' ? 'warn' : ''}">${esc(label)}</span><span class="spacer"></span>
+        <button class="btn small" id="sync-now" ${st.state === 'syncing' ? 'disabled' : ''}>Sync now</button>
+        <button class="btn small" id="sign-out">Sign out</button></div>`;
+    el.querySelector('#sync-now').onclick = () => sync.syncNow();
+    el.querySelector('#sign-out').onclick = () => {
+      if (!confirm('Sign out on this device? Your tasks stay here, but stop syncing until you sign in again.')) return;
+      sync.signOut(); toast('Signed out');
+    };
+    return;
+  }
+  el.innerHTML = `
+    <h2>Sync across devices</h2>
+    <p class="muted" style="margin:6px 0 0;font-size:14px">Sign in with your email to keep your phone and computer in sync. Tasks already on this device are kept and merged.</p>
+    ${!signin.codeSent ? `
+      <form id="si-email" class="add-form">
+        <input class="input" type="email" name="email" required placeholder="you@example.com" autocomplete="email" value="${esc(signin.email)}" aria-label="Email" />
+        <button class="btn primary" type="submit" ${signin.busy ? 'disabled' : ''}>${signin.busy ? 'Sending…' : 'Send code'}</button>
+      </form>` : `
+      <form id="si-code" class="stack">
+        <p style="margin:0;font-size:14px">We emailed a code to <b>${esc(signin.email)}</b>. Enter it below.</p>
+        <div class="add-form">
+          <input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,10}" required placeholder="123456" aria-label="Code from email" />
+          <button class="btn primary" type="submit" ${signin.busy ? 'disabled' : ''}>${signin.busy ? 'Checking…' : 'Sign in'}</button>
+        </div>
+        <div><button class="btn small ghost" type="button" id="si-back">Use a different email</button></div>
+      </form>`}`;
+  const run = async (fn) => {
+    signin.busy = true; renderSyncCard(el);
+    try { await fn(); } catch (e) { toast(e.message || 'Something went wrong'); }
+    signin.busy = false; renderSyncCard(el);
+  };
+  el.querySelector('#si-email')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    signin.email = e.target.email.value.trim();
+    run(async () => { await sync.sendCode(signin.email); signin.codeSent = true; toast('Code sent — check your email'); });
+  });
+  el.querySelector('#si-code')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const code = e.target.code.value;
+    run(async () => {
+      await sync.verifyCode(signin.email, code);
+      signin.codeSent = false;
+      toast('Signed in — syncing your tasks');
+      await sync.syncNow();
+    });
+  });
+  el.querySelector('#si-back')?.addEventListener('click', () => { signin.codeSent = false; renderSyncCard(el); });
+}
+
+// Re-render after data arrives from another device, unless the user is mid-edit.
+function refreshFromSync() {
+  const a = document.activeElement;
+  const typing = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.value;
+  if ($sheet.open || typing) return;
+  route();
+}
+
+let syncStatus = { state: 'signed-out' };
+const $syncChip = document.getElementById('sync-chip');
+sync.onStatus((st) => {
+  const wasIn = syncStatus.state !== 'signed-out';
+  syncStatus = st;
+  const signedInChanged = wasIn !== (st.state !== 'signed-out');
+  if ($syncChip) {
+    const show = sync.configured && st.state !== 'signed-out';
+    $syncChip.hidden = !show;
+    $syncChip.dataset.state = st.state;
+    $syncChip.title = { syncing: 'Syncing…', synced: 'Synced', offline: 'Offline — will sync later', error: `Sync problem: ${st.error}`, idle: 'Connecting…' }[st.state] || '';
+    $syncChip.querySelector('span').textContent = { syncing: 'Syncing', synced: 'Synced', offline: 'Offline', error: 'Sync issue', idle: '…' }[st.state] || '';
+  }
+  if (location.hash.startsWith('#/settings')) {
+    if (signedInChanged) renderSettings();
+    else renderSyncCard(document.getElementById('sync-card'));
+  }
+});
 
 // =====================================================================
 // BOOT: auto-close past days, and watch for midnight while open
@@ -648,6 +747,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) chec
 
 runRollover(true);
 route();
+sync.startSync(store, { onRemote: refreshFromSync });
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

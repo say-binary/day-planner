@@ -1,7 +1,7 @@
 // Offline support: cache the app shell, serve it network-first with cache fallback.
-const CACHE = 'day-planner-v2';
+const CACHE = 'day-planner-v3';
 const SHELL = [
-  './', './index.html', './css/styles.css', './js/app.js', './js/store.js',
+  './', './index.html', './css/styles.css', './js/app.js', './js/store.js', './js/sync.js', './js/config.js',
   './manifest.webmanifest', './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png',
 ];
 self.addEventListener('install', (e) => {

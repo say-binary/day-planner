@@ -301,3 +301,14 @@ table.data th { color: var(--text-2); font-weight: 600; }
 .weekday-pick span { display: grid; place-items: center; width: 38px; height: 34px; border-radius: 8px; border: 1px solid var(--border); font-size: 13px; cursor: pointer; }
 .weekday-pick input:checked + span { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .weekday-pick input:focus-visible + span { outline: 2px solid var(--accent); }
+
+/* ---------- sync indicator ---------- */
+.topbar .brand { margin-right: auto; }
+.sync-chip { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; font-size: 12px; font-weight: 550; color: var(--text-2); text-decoration: none; padding: 4px 8px; border-radius: 999px; background: var(--surface-2); }
+.sync-chip i { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
+.sync-chip[data-state="synced"] i { background: var(--good); }
+.sync-chip[data-state="syncing"] i { background: var(--accent); animation: pulse 1s ease-in-out infinite; }
+.sync-chip[data-state="offline"] i { background: var(--warn); }
+.sync-chip[data-state="error"] i { background: var(--danger); }
+@keyframes pulse { 50% { opacity: .3; } }
+@media (max-width: 719px) { .sync-chip { margin-right: 0; } }

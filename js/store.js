@@ -31,8 +31,47 @@ function emptyState() {
     tasks: [],
     days: {},
     recurring: [],
-    settings: { streakThreshold: 0.8 },
+    settings: { streakThreshold: 0.8, updatedAt: '' },
+    deleted: {}, // id -> ISO time of deletion (tombstones, so deletes sync)
+    resetAt: '', // everything last changed before this was wiped (erase / restore)
   };
+}
+
+// ---------- sync merge ----------
+// Combine two copies of the state (e.g. this device + the cloud). Every task,
+// recurring rule, day and the settings carry `updatedAt`; the newer copy wins.
+// Deletions win over edits made before them. Pure function: inputs untouched.
+export function mergeStates(a, b) {
+  if (!b) return a;
+  if (!a) return b;
+  const newer = (x, y) => ((y?.updatedAt || '') > (x?.updatedAt || '') ? y : x);
+  const resetAt = [a.resetAt || '', b.resetAt || ''].sort().pop();
+  const deleted = { ...(a.deleted || {}) };
+  for (const [id, ts] of Object.entries(b.deleted || {})) if (!deleted[id] || ts > deleted[id]) deleted[id] = ts;
+  const alive = (x) => (x.updatedAt || '') >= resetAt && !(deleted[x.id] && deleted[x.id] >= (x.updatedAt || ''));
+
+  const byId = (xs, ys, combine = (w) => w) => {
+    const m = new Map();
+    for (const x of xs || []) m.set(x.id, x);
+    for (const y of ys || []) {
+      const x = m.get(y.id);
+      m.set(y.id, x ? combine(newer(x, y), x, y) : y);
+    }
+    return [...m.values()].filter(alive);
+  };
+  const tasks = byId(a.tasks, b.tasks);
+  // A recurring rule keeps the union of days it already generated, so neither
+  // device re-creates an instance the other one already made (or deleted).
+  const recurring = byId(a.recurring, b.recurring, (w, x, y) => ({
+    ...w, generated: [...new Set([...(x.generated || []), ...(y.generated || [])])],
+  }));
+  const days = {};
+  for (const k of new Set([...Object.keys(a.days || {}), ...Object.keys(b.days || {})])) {
+    const d = newer(a.days?.[k], b.days?.[k]) || a.days?.[k] || b.days?.[k];
+    if ((d.updatedAt || '') >= resetAt) days[k] = d;
+  }
+  const settings = newer(a.settings, b.settings) || a.settings;
+  return { ...a, version: SCHEMA_VERSION, tasks, recurring, days, settings, deleted, resetAt };
 }
 
 // Quick-add parser: "Call bank tomorrow #work !" ->
@@ -58,24 +97,32 @@ export function parseQuickAdd(text, baseDate, today) {
 
 export function createStore(storage, nowFn = () => new Date()) {
   let state = load();
+  const listeners = [];
+  const stamp = () => nowFn().toISOString();
+  const touch = (o) => { if (o) o.updatedAt = stamp(); return o; };
 
   function load() {
     try {
       const raw = storage.getItem(STORAGE_KEY);
       if (!raw) return emptyState();
       const s = JSON.parse(raw);
-      return { ...emptyState(), ...s, settings: { ...emptyState().settings, ...(s.settings || {}) } };
+      return normalize(s);
     } catch {
       return emptyState();
     }
   }
-  function save() {
+  function normalize(s) {
+    return { ...emptyState(), ...s, settings: { ...emptyState().settings, ...(s.settings || {}) } };
+  }
+  // `silent` skips change listeners (used when the change came from sync itself).
+  function save(silent = false) {
     storage.setItem(STORAGE_KEY, JSON.stringify(state));
+    if (!silent) listeners.forEach((fn) => fn());
   }
 
   const today = () => toDateStr(nowFn());
   const isClosed = (date) => !!state.days[date]?.closed;
-  const dayMeta = (date) => (state.days[date] ||= { closed: false });
+  const dayMeta = (date) => (state.days[date] ||= { closed: false, updatedAt: '' });
 
   function tasksOn(date) {
     return state.tasks.filter((t) => t.date === date).sort((a, b) => a.order - b.order);
@@ -121,15 +168,16 @@ export function createStore(storage, nowFn = () => new Date()) {
       r.generated ||= [];
       if (r.generated.includes(date) || !recurrenceMatches(r, date)) continue;
       r.generated.push(date);
-      state.tasks.push(newTask(date, { title: r.title, tags: r.tags, priority: r.priority }, r.id));
+      // Deterministic id: two devices generating the same instance won't duplicate it.
+      state.tasks.push(newTask(date, { title: r.title, tags: r.tags, priority: r.priority }, r.id, `r_${r.id}_${date}`));
       changed = true;
     }
     return changed;
   }
 
-  function newTask(date, { title, tags = [], priority = false, comment = '' }, recurringId = null) {
+  function newTask(date, { title, tags = [], priority = false, comment = '' }, recurringId = null, id = uid()) {
     const t = {
-      id: uid(),
+      id,
       title: title.trim(),
       date,
       originDate: date,
@@ -139,7 +187,8 @@ export function createStore(storage, nowFn = () => new Date()) {
       priority,
       order: nextOrder(date),
       carryCount: 0,
-      createdAt: nowFn().toISOString(),
+      createdAt: stamp(),
+      updatedAt: stamp(),
       completedAt: null,
       recurringId,
       dueAt: null, // reserved for V2 deadlines
@@ -174,21 +223,25 @@ export function createStore(storage, nowFn = () => new Date()) {
       if (rec && rec.freq === 'daily') {
         // A daily habit isn't carried (tomorrow has its own copy) — it's missed.
         t.status = 'missed';
+        touch(t);
         summary.carried--;
         summary.missed++;
         continue;
       }
       // Leave a record on the closed day, move the live task forward.
-      state.tasks.push({ ...t, id: uid(), status: 'carried', carriedTo: target });
+      // Leave a record on the closed day (deterministic id so syncing devices agree).
+      state.tasks.push({ ...t, id: `${t.id}~${date}`, status: 'carried', carriedTo: target, updatedAt: stamp() });
       t.date = target;
       t.carryCount += 1;
       t.order = nextOrder(target);
+      touch(t);
     }
     const meta = dayMeta(date);
     meta.closed = true;
     meta.closedAt = nowFn().toISOString();
     meta.reflection = reflection;
     meta.summary = summary;
+    touch(meta);
     return { date, target, summary };
   }
 
@@ -281,6 +334,7 @@ export function createStore(storage, nowFn = () => new Date()) {
       const allowed = ['title', 'comment', 'tags', 'priority'];
       for (const k of allowed) if (k in patch) t[k] = patch[k];
       if (typeof t.title === 'string') t.title = t.title.trim() || t.title;
+      touch(t);
       save();
       return t;
     },
@@ -298,6 +352,7 @@ export function createStore(storage, nowFn = () => new Date()) {
       } else {
         t.completedAt = null;
       }
+      touch(t);
       save();
       return t;
     },
@@ -310,6 +365,7 @@ export function createStore(storage, nowFn = () => new Date()) {
       if (newDate < today()) throw new Error("Can't move a task into the past.");
       t.date = newDate;
       t.order = nextOrder(newDate);
+      touch(t);
       save();
       return t;
     },
@@ -320,6 +376,7 @@ export function createStore(storage, nowFn = () => new Date()) {
       // Completed tasks may be removed from the archive even after the day closed.
       if (t.status !== 'done') assertOpen(t.date);
       state.tasks = state.tasks.filter((x) => x.id !== id);
+      state.deleted[id] = stamp();
       save();
     },
 
@@ -327,7 +384,7 @@ export function createStore(storage, nowFn = () => new Date()) {
       assertOpen(date);
       orderedIds.forEach((id, i) => {
         const t = getTask(id);
-        if (t && t.date === date) t.order = i;
+        if (t && t.date === date && t.order !== i) { t.order = i; touch(t); }
       });
       save();
     },
@@ -343,7 +400,7 @@ export function createStore(storage, nowFn = () => new Date()) {
     },
 
     setReflection(date, text) {
-      dayMeta(date).reflection = text;
+      touch(Object.assign(dayMeta(date), { reflection: text }));
       save();
     },
 
@@ -420,7 +477,7 @@ export function createStore(storage, nowFn = () => new Date()) {
     // ---- recurring ----
     addRecurring({ title, freq, weekdays = [], monthDay = 1, tags = [], priority = false }) {
       if (!title?.trim()) throw new Error('Recurring task needs a title.');
-      const r = { id: uid(), title: title.trim(), freq, weekdays, monthDay, tags, priority, startDate: today(), active: true, generated: [] };
+      const r = { id: uid(), title: title.trim(), freq, weekdays, monthDay, tags, priority, startDate: today(), active: true, generated: [], updatedAt: stamp() };
       state.recurring.push(r);
       ensureRecurring(today());
       save();
@@ -428,15 +485,16 @@ export function createStore(storage, nowFn = () => new Date()) {
     },
     toggleRecurring(id) {
       const r = state.recurring.find((x) => x.id === id);
-      if (r) { r.active = !r.active; save(); }
+      if (r) { r.active = !r.active; touch(r); save(); }
     },
     deleteRecurring(id) {
       state.recurring = state.recurring.filter((x) => x.id !== id);
+      state.deleted[id] = stamp();
       save();
     },
 
     // ---- settings / data ----
-    setSetting(k, v) { state.settings[k] = v; save(); },
+    setSetting(k, v) { state.settings[k] = v; touch(state.settings); save(); },
     exportJSON() { return JSON.stringify(state, null, 2); },
     exportCSV() {
       const cols = ['date', 'title', 'status', 'comment', 'tags', 'priority', 'carryCount', 'originDate', 'completedAt'];
@@ -450,10 +508,29 @@ export function createStore(storage, nowFn = () => new Date()) {
     importJSON(text) {
       const s = JSON.parse(text);
       if (!s || !Array.isArray(s.tasks) || typeof s.days !== 'object') throw new Error('Not a valid backup file.');
-      state = { ...emptyState(), ...s };
+      // A restore replaces everything, on every synced device too.
+      const now = stamp();
+      state = normalize(s);
+      state.resetAt = now;
+      state.deleted = {};
+      state.tasks.forEach((t) => (t.updatedAt = now));
+      state.recurring.forEach((r) => (r.updatedAt = now));
+      Object.values(state.days).forEach((d) => (d.updatedAt = now));
+      state.settings.updatedAt = now;
       save();
     },
-    reset() { state = emptyState(); save(); },
+    reset() { state = emptyState(); state.resetAt = stamp(); save(); },
+
+    // ---- sync hooks ----
+    onChange(fn) { listeners.push(fn); },
+    // Merge a remote copy in. Returns true if anything local changed.
+    mergeRemote(remote) {
+      const before = JSON.stringify(state);
+      state = normalize(mergeStates(state, remote));
+      const changed = JSON.stringify(state) !== before;
+      if (changed) save(true);
+      return changed;
+    },
   };
   return api;
 }

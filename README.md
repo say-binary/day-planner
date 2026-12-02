@@ -15,7 +15,7 @@ Then open http://localhost:5173.
 
 **On your phone (same Wi-Fi):** find your Mac's IP address with `ipconfig getifaddr en0`, then open `http://<that-ip>:5173` on the phone.
 Over a plain IP address, offline mode and "install as app" are turned off, because browsers allow those only on `localhost` or HTTPS. Both turn on once the app is deployed.
-Data is stored **per browser**: your phone and your laptop each keep their own copy until sync is added.
+Without sync, data is stored **per browser**: each device keeps its own copy.
 
 ## Run tests
 
@@ -43,12 +43,26 @@ index.html              app shell
 css/styles.css          styles (light + dark mode)
 js/store.js             all data + business logic (no DOM) — swap storage here for sync later
 js/app.js               UI: routing, day view, completed, analytics, settings
+js/sync.js              sign-in (email code) + cloud sync via Supabase REST
+js/config.js            Supabase URL + anon key (empty = no sync)
+supabase/schema.sql     database table + row-level security
 sw.js, manifest.webmanifest, icons/   offline + install support
-tests/store.test.mjs    unit tests for the logic
+tests/                  unit tests for the logic and the two-device sync merge
 ```
 
-## Going live (next steps)
+## Live site
 
-1. **Host it as-is:** drag the `day-planner` folder onto Netlify, Vercel or GitHub Pages. You get HTTPS, so offline mode and install work. Data still stays on each device.
-2. **Sync across devices:** add login and a small backend such as Supabase or Firebase. `store.js` already takes a storage adapter, so the swap is limited to that one file.
-3. **V2 deadlines:** each task already has a `dueAt` field reserved for "by afternoon", "by Friday" and so on.
+https://say-binary.github.io/day-planner/ is deployed by GitHub Pages from the `main` branch. Push to `main` and the site updates in about a minute.
+
+## Sync across devices
+
+Sign in under **Settings → Sync** with an emailed 6-digit code, and tasks sync between your phone and computer through Supabase. To set up the backend, follow [SUPABASE_SETUP.md](SUPABASE_SETUP.md), then put the project URL and anon key in `js/config.js`.
+
+How it works:
+- The app always reads and writes local storage first, so it's instant and works offline. Changes are pushed about a second after you make them, and pulled when the app opens, comes back to the foreground, reconnects, or every minute while it's open.
+- Every task, day, recurring rule and setting carries an `updatedAt` timestamp. Merging keeps the newer copy, and deletes win over older edits (they're recorded as tombstones). Edits made offline on two devices therefore combine instead of overwriting each other.
+- "Erase all data" and "Restore backup" apply to every synced device.
+
+## Next steps
+
+- **V2 deadlines:** each task already has a `dueAt` field reserved for "by afternoon", "by Friday" and so on.
